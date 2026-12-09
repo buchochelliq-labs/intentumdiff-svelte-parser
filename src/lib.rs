@@ -1206,6 +1206,32 @@ export!(SvelteParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        SvelteParser::process(source.to_string(), "svelte".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        SvelteParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("example.svelte", "", "svelte"),
+            ("App.SVELTE", "", "svelte"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "svelte",
+        language_ids: ["svelte"],
+        samples: [
+            &SvelteParser::example("svelte".to_string()).old,
+            &SvelteParser::example("svelte".to_string()).new,
+        ],
+        exported_grammar_id: SvelteParser::grammar_id,
+        exported_language_ids: SvelteParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
 
     #[test]
