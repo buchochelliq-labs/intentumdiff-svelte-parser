@@ -788,9 +788,17 @@ fn extract_template_text(
     flush(children, text_start, bytes.len());
 }
 
+/// What follows *word* and the white space after it, when *line* starts with that word. The
+/// amount of white space between two words of a statement does not matter.
+fn after_word<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(word)?;
+    let next = rest.trim_start();
+    (next.len() < rest.len()).then_some(next)
+}
+
 fn declaration_name(line: &str) -> Option<&str> {
-    for keyword in ["const ", "let ", "var "] {
-        if let Some(rest) = line.strip_prefix(keyword) {
+    for keyword in ["const", "let", "var"] {
+        if let Some(rest) = after_word(line, keyword) {
             let name = rest
                 .split(|c: char| c.is_whitespace() || c == '=' || c == ':' || c == ';')
                 .next()
@@ -804,7 +812,7 @@ fn declaration_name(line: &str) -> Option<&str> {
 }
 
 fn function_name(line: &str) -> Option<&str> {
-    if let Some(rest) = line.strip_prefix("function ") {
+    if let Some(rest) = after_word(line, "function") {
         let name = rest
             .split(|c: char| c.is_whitespace() || c == '(')
             .next()
@@ -822,9 +830,9 @@ fn assignment_label(line: &str) -> Option<String> {
             let label = left.trim();
             if !label.is_empty()
                 && !label.starts_with("return")
-                && !label.starts_with("const ")
-                && !label.starts_with("let ")
-                && !label.starts_with("var ")
+                && after_word(label, "const").is_none()
+                && after_word(label, "let").is_none()
+                && after_word(label, "var").is_none()
             {
                 return Some(label.to_string());
             }
@@ -924,7 +932,7 @@ fn extract_script_children(
         let start_col = line_column(line_idx, first_line_column, leading);
         let end_col = start_col + line.len() as u32;
         let child_id = format!("{}.{}", id_prefix, children.len());
-        let node = if line.starts_with("import ") {
+        let node = if after_word(&line, "import").is_some() {
             Some(make_leaf(
                 &child_id, "import_statement", normalize_js(&line, &mut false),
                 absolute_line, start_col, end_col,
@@ -1704,5 +1712,24 @@ mod tests {
             }
         }
         labels
+    }
+
+    // More than one space after a keyword made a declaration another statement.
+    #[test]
+    fn the_amount_of_space_between_words_of_a_statement_does_not_matter() {
+        let page = |line: &str| tree(&format!("<script>\n  {line}\n</script>\n"));
+        for (old, new) in [
+            ("let name = 'World';", "let  name = 'World';"),
+            ("const n = 1;", "const \t n  =  1;"),
+            ("function increment() {", "function  increment()  {"),
+            ("import A from './a';", "import  A  from './a';"),
+        ] {
+            assert_eq!(shape(&page(old)), shape(&page(new)), "{new}");
+        }
+        let new = page("function  increment() {");
+        assert!(find_node(&new, "function_declaration", "increment").is_some());
+        for (old, new) in [("let a = 'x y';", "let a = 'x  y';"), ("let a = `x y`;", "let a = `x  y`;"), ("let a = 1;", "leta = 1;")] {
+            assert_ne!(shape(&page(old)), shape(&page(new)), "{new}");
+        }
     }
 }
