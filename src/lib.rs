@@ -90,7 +90,8 @@ fn parse_tag_open(line: &str) -> Option<(String, String)> {
         return None;
     }
     let attrs = rest[tag_end..].trim().trim_end_matches('>').to_string();
-    Some((tag.to_lowercase(), attrs))
+    // `<Script>` is a component, and `<script>` is not.
+    Some((tag.to_string(), attrs))
 }
 
 fn attr_contains(attrs: &str, keyword: &str) -> bool {
@@ -143,6 +144,10 @@ fn expression_end(source: &str, start: usize) -> Option<usize> {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if matches!(b, b'"' | b'\'' | b'`') => quote = Some(b),
+            None if b == b'/' => {
+                i = comment_or_regex_end(source, start, i)?;
+                continue;
+            }
             None if b == b'{' => depth += 1,
             None if b == b'}' => {
                 depth = depth.saturating_sub(1);
@@ -155,6 +160,39 @@ fn expression_end(source: &str, start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Byte offset just past the `/` at `at` in the expression that starts at `start`, or past the
+/// whole comment or regular expression that it opens: a quote or a brace in those is only text.
+/// `None` for a comment without an end.
+fn comment_or_regex_end(source: &str, start: usize, at: usize) -> Option<usize> {
+    let rest = &source[at..];
+    if rest.starts_with("/*") {
+        return rest[2..].find("*/").map(|n| at + 2 + n + 2);
+    }
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    if line.starts_with("//") {
+        return Some(at + line.len());
+    }
+    let before = source[start..at].trim_end();
+    let closes_block = before == "{"
+        && ["/if", "/each", "/await", "/key", "/snippet"]
+            .iter()
+            .any(|tag| rest.strip_prefix(tag).is_some_and(|after| after.trim_start().starts_with('}')));
+    if !closes_block && regex_allowed(before) {
+        let (mut in_class, mut escaped) = (false, false);
+        for (n, c) in line.char_indices().skip(1) {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '/' if !in_class => return Some(at + n + 1),
+                _ => {}
+            }
+        }
+    }
+    Some(at + 1)
 }
 
 /// Byte span `(start, end)` of the first `</tag>` at or after `from`.
@@ -298,7 +336,12 @@ fn normalize_js(text: &str, in_comment: &mut bool) -> String {
             continue;
         }
         match c {
-            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                pending_space = true;
+            }
             '/' if chars.get(i + 1) == Some(&'*') => {
                 *in_comment = true;
                 i += 2;
@@ -451,8 +494,7 @@ fn extract_blocks(source: &str) -> Vec<SfcBlock> {
                 .trim_end_matches('>')
                 .split(|c: char| c.is_whitespace())
                 .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
             if let Some(index) = open_elements.iter().rposition(|open| *open == name) {
                 open_elements.truncate(index);
             }
@@ -604,188 +646,111 @@ fn parse_attr_labels(attrs: &str) -> Vec<(String, usize, usize)> {
         .collect()
 }
 
-fn parse_tag_segment(segment: &str) -> Option<(String, String)> {
-    let trimmed = segment.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('!') {
-        return None;
-    }
-    let tag_end = trimmed
-        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-        .unwrap_or(trimmed.len());
-    let tag = trimmed[..tag_end].trim();
-    if tag.is_empty() {
-        return None;
-    }
-    let attrs = trimmed[tag_end..]
-        .trim()
-        .trim_end_matches('/')
-        .trim()
-        .to_string();
-    Some((tag.to_lowercase(), attrs))
+/// Byte offset just past the start of `</tag` at or after `from`, or the end of the content.
+fn raw_text_end(content: &str, from: usize, tag: &str) -> usize {
+    let lower = content[from..].to_ascii_lowercase();
+    lower.find(&format!("</{tag}")).map_or(content.len(), |at| from + at)
 }
 
+/// The markup of a template in the order of the source: elements with their attributes,
+/// `{...}` expressions and text. A tag and an expression are read whole, wherever their lines
+/// break, so an edit inside a tag that spans lines is an edit of that attribute.
 fn extract_template_children(
     content: &str,
     start_line: u32,
     first_line_column: u32,
     id_prefix: &str,
 ) -> Vec<SemanticNode> {
-    let mut children = Vec::new();
-    for (line_idx, line) in content.lines().enumerate() {
-        let absolute_line = start_line + line_idx as u32;
-        let mut rest = line;
-        let mut consumed = 0;
-        while let Some(open_idx) = rest.find('<') {
-            let after_open = &rest[open_idx + 1..];
-            if let Some(close_idx) = after_open.find('>') {
-                let segment = &after_open[..close_idx];
-                if let Some((tag, attrs)) = parse_tag_segment(segment) {
-                    let child_id = format!("{}.{}", id_prefix, children.len());
-                    let local_start = consumed + open_idx;
-                    let local_end = local_start + 2 + close_idx;
-                    let attr_start = segment.find(&attrs).unwrap_or(segment.len());
-                    let attr_children = parse_attr_labels(&attrs)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (label, a, b))| {
-                            make_leaf(
-                                &format!("{}.{}", child_id, i),
-                                "attribute",
-                                label,
-                                absolute_line,
-                                line_column(line_idx, first_line_column, local_start + 1 + attr_start + a),
-                                line_column(line_idx, first_line_column, local_start + 1 + attr_start + b),
-                            )
-                        })
-                        .collect();
-                    children.push(
-                        SemanticNodeBuilder::new(
-                            &child_id,
-                            "element",
-                            tag,
-                            absolute_line,
-                            line_column(line_idx, first_line_column, local_start),
-                            absolute_line,
-                            line_column(line_idx, first_line_column, local_end),
-                            "",
-                        )
-                        .children(attr_children)
-                        .build(),
-                    );
-                }
-                consumed += open_idx + close_idx + 2;
-                rest = &after_open[close_idx + 1..];
-            } else {
-                break;
-            }
-        }
-        let mut cursor = 0;
-        while let Some(relative) = line[cursor..].find('{') {
-            let brace = cursor + relative;
-            if line[brace..].starts_with("{{") {
-                cursor = brace + 2;
-                continue;
-            }
-            let after = brace + 1;
-            let Some(close_rel) = line[after..].find('}') else { break };
-            let close = after + close_rel;
-            let raw_label = &line[after..close];
-            let label = raw_label.trim();
-            if !label.is_empty() && !label.starts_with('/') {
-                let leading = raw_label.len() - raw_label.trim_start().len();
-                let start = after + leading;
-                let child_id = format!("{}.{}", id_prefix, children.len());
-                // `{#if cond}` / `{#each items as item}` carry control-flow
-                // conditions; keep them instead of dropping the payload.
-                let node_type = if label.starts_with('#') { "block_tag" } else { "interpolation" };
-                children.push(make_leaf(
-                    &child_id, node_type, normalize_js(label, &mut false), absolute_line,
-                    line_column(line_idx, first_line_column, start),
-                    line_column(line_idx, first_line_column, start + label.len()),
-                ));
-            }
-            cursor = close + 1;
-        }
-    }
-    extract_template_text(content, start_line, first_line_column, id_prefix, &mut children);
-    children
-}
-
-/// Static template text (DOM text content) between tags, outside `{...}` and
-/// `<!-- -->`. Whitespace runs collapse to one space, so reflowing markup stays
-/// layout-only while any wording, number or symbol edit is a semantic payload.
-fn extract_template_text(
-    content: &str,
-    start_line: u32,
-    first_line_column: u32,
-    id_prefix: &str,
-    children: &mut Vec<SemanticNode>,
-) {
+    let line_starts: Vec<usize> =
+        std::iter::once(0).chain(content.match_indices('\n').map(|(at, _)| at + 1)).collect();
     let position = |offset: usize| -> (u32, u32) {
-        let (line, col) = source_position(content, offset);
-        let col = if line == 0 { first_line_column + col } else { col };
-        (start_line + line, col)
+        let line = line_starts.partition_point(|start| *start <= offset) - 1;
+        let column = (offset - line_starts[line]) as u32;
+        (start_line + line as u32, if line == 0 { first_line_column + column } else { column })
     };
-    let flush = |children: &mut Vec<SemanticNode>, from: usize, to: usize| {
+    let spanned = |id: &str, node_type: &str, label: String, start: usize, end: usize| {
+        let ((sl, sc), (el, ec)) = (position(start), position(end));
+        SemanticNodeBuilder::new(id, node_type, label, sl, sc, el, ec, "")
+    };
+    let mut children: Vec<SemanticNode> = Vec::new();
+    // Static text (DOM text content). Runs of white space collapse to one space, so reflowing
+    // markup stays layout while any edit of a word, number or symbol is a change.
+    let text = |children: &mut Vec<SemanticNode>, from: usize, to: usize| {
         let raw = &content[from..to];
         let label = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if label.is_empty() {
-            return;
+        if !label.is_empty() {
+            let start = from + raw.len() - raw.trim_start().len();
+            let id = format!("{}.{}", id_prefix, children.len());
+            children.push(spanned(&id, "text", label, start, from + raw.trim_end().len()).build());
         }
-        let lead = raw.len() - raw.trim_start().len();
-        let trail = raw.trim_end().len();
-        let (sl, sc) = position(from + lead);
-        let (el, ec) = position(from + trail);
-        let id = format!("{}.{}", id_prefix, children.len());
-        children.push(SemanticNodeBuilder::new(&id, "text", label, sl, sc, el, ec, "").build());
     };
     let bytes = content.as_bytes();
     let mut text_start = 0;
     let mut i = 0;
     while i < bytes.len() {
+        let next = bytes.get(i + 1).copied().unwrap_or(b' ');
         match bytes[i] {
             b'<' if content[i..].starts_with("<!--") => {
-                flush(children, text_start, i);
+                text(&mut children, text_start, i);
                 i = content[i + 4..].find("-->").map_or(content.len(), |n| i + 4 + n + 3);
                 text_start = i;
             }
-            b'<' if bytes
-                .get(i + 1)
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/' || *b == b'!') =>
-            {
-                flush(children, text_start, i);
-                i = tag_end(content, i).unwrap_or(content.len());
+            b'<' if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!') => {
+                text(&mut children, text_start, i);
+                let end = tag_end(content, i).unwrap_or(content.len());
+                if next.is_ascii_alphabetic() {
+                    let inner = content[i + 1..end].trim_end_matches('>');
+                    let name_end = inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len());
+                    let name = &inner[..name_end];
+                    let raw_attrs = &inner[name_end..];
+                    let attrs = raw_attrs.trim_end().trim_end_matches('/');
+                    let attrs_start = i + 1 + name_end;
+                    let id = format!("{}.{}", id_prefix, children.len());
+                    let attributes = parse_attr_labels(attrs)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, (label, a, b))| {
+                            spanned(&format!("{id}.{n}"), "attribute", label, attrs_start + a, attrs_start + b).build()
+                        })
+                        .collect();
+                    // `<Button>` is a component and `<button>` an element, so case counts.
+                    children.push(spanned(&id, "element", name.to_string(), i, end).children(attributes).build());
+                    i = end;
+                    // The text of a nested `<script>` or `<style>` is not markup.
+                    if matches!(name, "script" | "style") && !raw_attrs.trim_end().ends_with('/') {
+                        let close = raw_text_end(content, i, name);
+                        text(&mut children, i, close);
+                        i = close;
+                    }
+                }
+                i = i.max(end);
                 text_start = i;
             }
             b'{' => {
-                flush(children, text_start, i);
-                let mut depth = 0usize;
-                let mut quote: Option<u8> = None;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    match quote {
-                        Some(q) if b == q => quote = None,
-                        Some(_) if b == b'\\' => i += 1,
-                        Some(_) => {}
-                        None if matches!(b, b'"' | b'\'' | b'`') => quote = Some(b),
-                        None if b == b'{' => depth += 1,
-                        None if b == b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        None => {}
+                text(&mut children, text_start, i);
+                let end = expression_end(content, i);
+                let inner_end = end.map_or(content.len(), |end| end - 1);
+                let raw = &content[i + 1..inner_end];
+                let inner = raw.trim();
+                // `{/if}` closes a block and says nothing of its own.
+                if !matches!(inner, "" | "/if" | "/each" | "/await" | "/key" | "/snippet") {
+                    let label = normalize_js(inner, &mut false);
+                    if !label.is_empty() {
+                        // `{#if cond}` / `{#each items as item}` carry a condition.
+                        let node_type = if inner.starts_with('#') { "block_tag" } else { "interpolation" };
+                        let start = i + 1 + raw.len() - raw.trim_start().len();
+                        let id = format!("{}.{}", id_prefix, children.len());
+                        children.push(spanned(&id, node_type, label, start, start + inner.len()).build());
                     }
-                    i += 1;
                 }
-                i = (i + 1).min(bytes.len());
+                i = end.unwrap_or(content.len());
                 text_start = i;
             }
             _ => i += 1,
         }
     }
-    flush(children, text_start, bytes.len());
+    text(&mut children, text_start, bytes.len());
+    children
 }
 
 /// What follows *word* and the white space after it, when *line* starts with that word. The
@@ -1573,6 +1538,84 @@ mod tests {
         let c = tree("<!-- <p>Ready</p> -->\n<p>Ready</p>\n");
         let texts = collect_labels(&c).into_iter().filter(|l| l == "Ready").count();
         assert_eq!(texts, 1);
+    }
+
+    /// The nodes of the template as `kind label @first row-last row`.
+    fn template(source: &str) -> Vec<String> {
+        fn add(node: &serde_json::Value, out: &mut Vec<String>) {
+            let at = &node["position"];
+            let (kind, label) = (node["node_type"].as_str().unwrap(), node["label"].as_str().unwrap());
+            out.push(format!("{kind} {label} @{}-{}", at["start_line"], at["end_line"]));
+            node["children"].as_array().unwrap().iter().for_each(|child| add(child, out));
+        }
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(source, "App.svelte")).unwrap();
+        let mut out = Vec::new();
+        tree["children"][0]["children"].as_array().unwrap().iter().for_each(|child| add(child, &mut out));
+        out
+    }
+
+    /// A tag was read only when it stood on one line, and only up to its first `>`.
+    #[test]
+    fn a_tag_over_several_lines_keeps_its_attributes() {
+        assert_eq!(
+            template("<Button\n  id=\"x\"\n  onclick={() => a > b}\n  disabled\n>\n  Go\n</Button>\n<img\n  src=\"a\" />\n"),
+            [
+                "element Button @0-4",
+                "attribute id=x @1-1",
+                "attribute onclick=()=>a>b @2-2",
+                "attribute disabled @3-3",
+                "text Go @5-5",
+                "element img @7-8",
+                "attribute src=a @8-8",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_expression_over_several_lines_is_one_node() {
+        let source = "{#if a &&\n  b}\n  <p>{f(\n    1, // one\n    { c: 2 }\n  )}</p>\n{:else}\n  {/x/.test(y)}\n{/if}\n";
+        assert_eq!(
+            template(source),
+            [
+                "block_tag #if a&&b @0-1",
+                "element p @2-2",
+                "interpolation f(1,{c:2}) @2-5",
+                "interpolation :else @6-6",
+                "interpolation /x/.test(y) @7-7",
+            ]
+        );
+        assert_eq!(template(source), template(&source.replace("// one", "// 1")));
+    }
+
+    /// A quote or a brace in a comment or a regular expression took in the rest of the template.
+    #[test]
+    fn a_quote_in_a_comment_or_a_regex_does_not_run_on() {
+        let button = ["element button @1-1", "attribute disabled=locked @1-1", "text Save @1-1"];
+        for (expression, label) in [
+            ("{value /* don't } */}", "interpolation value @0-0"),
+            ("{/['\"}]/.test(a)}", "interpolation /['\"}]/.test(a) @0-0"),
+            ("{a / b}", "interpolation a/b @0-0"),
+        ] {
+            let nodes = template(&format!("{expression}\n<button disabled={{locked}}>Save</button>\n"));
+            assert_eq!(nodes[0], label);
+            assert_eq!(nodes[1..], button);
+        }
+        let nodes = template("{value // don't }\n}<b>x</b>\n<i a={b /* it's */}>y</i>\n");
+        assert_eq!(nodes[..3], ["interpolation value @0-0", "element b @1-1", "text x @1-1"]);
+        assert_eq!(nodes[3], "element i @2-2");
+        assert_eq!(nodes.last().unwrap(), "text y @2-2");
+        assert_eq!(template("{#if a}{/if}<b>1/2</b>\n")[1..], ["element b @0-0", "text 1/2 @0-0"]);
+    }
+
+    #[test]
+    fn the_text_of_a_nested_script_is_not_markup() {
+        assert_eq!(
+            template("<svelte:head><script>if (a <b) { c }</script></svelte:head>\n"),
+            ["element svelte:head @0-0", "element script @0-0", "text if (a <b) { c } @0-0"]
+        );
+        // A component is not the element with the same letters.
+        assert_eq!(template("<Script><p>a</p></Script>\n")[1], "element p @0-0");
+        assert_ne!(template("<Link />"), template("<link />"));
     }
 
     #[test]
