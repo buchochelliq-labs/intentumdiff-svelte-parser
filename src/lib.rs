@@ -144,6 +144,10 @@ fn expression_end(source: &str, start: usize) -> Option<usize> {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if matches!(b, b'"' | b'\'' | b'`') => quote = Some(b),
+            None if b == b'/' => {
+                i = comment_or_regex_end(source, start, i)?;
+                continue;
+            }
             None if b == b'{' => depth += 1,
             None if b == b'}' => {
                 depth = depth.saturating_sub(1);
@@ -156,6 +160,39 @@ fn expression_end(source: &str, start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Byte offset just past the `/` at `at` in the expression that starts at `start`, or past the
+/// whole comment or regular expression that it opens: a quote or a brace in those is only text.
+/// `None` for a comment without an end.
+fn comment_or_regex_end(source: &str, start: usize, at: usize) -> Option<usize> {
+    let rest = &source[at..];
+    if rest.starts_with("/*") {
+        return rest[2..].find("*/").map(|n| at + 2 + n + 2);
+    }
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    if line.starts_with("//") {
+        return Some(at + line.len());
+    }
+    let before = source[start..at].trim_end();
+    let closes_block = before == "{"
+        && ["/if", "/each", "/await", "/key", "/snippet"]
+            .iter()
+            .any(|tag| rest.strip_prefix(tag).is_some_and(|after| after.trim_start().starts_with('}')));
+    if !closes_block && regex_allowed(before) {
+        let (mut in_class, mut escaped) = (false, false);
+        for (n, c) in line.char_indices().skip(1) {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '/' if !in_class => return Some(at + n + 1),
+                _ => {}
+            }
+        }
+    }
+    Some(at + 1)
 }
 
 /// Byte span `(start, end)` of the first `</tag>` at or after `from`.
@@ -1548,6 +1585,26 @@ mod tests {
             ]
         );
         assert_eq!(template(source), template(&source.replace("// one", "// 1")));
+    }
+
+    /// A quote or a brace in a comment or a regular expression took in the rest of the template.
+    #[test]
+    fn a_quote_in_a_comment_or_a_regex_does_not_run_on() {
+        let button = ["element button @1-1", "attribute disabled=locked @1-1", "text Save @1-1"];
+        for (expression, label) in [
+            ("{value /* don't } */}", "interpolation value @0-0"),
+            ("{/['\"}]/.test(a)}", "interpolation /['\"}]/.test(a) @0-0"),
+            ("{a / b}", "interpolation a/b @0-0"),
+        ] {
+            let nodes = template(&format!("{expression}\n<button disabled={{locked}}>Save</button>\n"));
+            assert_eq!(nodes[0], label);
+            assert_eq!(nodes[1..], button);
+        }
+        let nodes = template("{value // don't }\n}<b>x</b>\n<i a={b /* it's */}>y</i>\n");
+        assert_eq!(nodes[..3], ["interpolation value @0-0", "element b @1-1", "text x @1-1"]);
+        assert_eq!(nodes[3], "element i @2-2");
+        assert_eq!(nodes.last().unwrap(), "text y @2-2");
+        assert_eq!(template("{#if a}{/if}<b>1/2</b>\n")[1..], ["element b @0-0", "text 1/2 @0-0"]);
     }
 
     #[test]
