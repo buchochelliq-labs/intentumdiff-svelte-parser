@@ -90,7 +90,8 @@ fn parse_tag_open(line: &str) -> Option<(String, String)> {
         return None;
     }
     let attrs = rest[tag_end..].trim().trim_end_matches('>').to_string();
-    Some((tag.to_lowercase(), attrs))
+    // `<Script>` is a component, and `<script>` is not.
+    Some((tag.to_string(), attrs))
 }
 
 fn attr_contains(attrs: &str, keyword: &str) -> bool {
@@ -456,8 +457,7 @@ fn extract_blocks(source: &str) -> Vec<SfcBlock> {
                 .trim_end_matches('>')
                 .split(|c: char| c.is_whitespace())
                 .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
             if let Some(index) = open_elements.iter().rposition(|open| *open == name) {
                 open_elements.truncate(index);
             }
@@ -680,9 +680,8 @@ fn extract_template_children(
                     children.push(spanned(&id, "element", name.to_string(), i, end).children(attributes).build());
                     i = end;
                     // The text of a nested `<script>` or `<style>` is not markup.
-                    let raw = name.to_ascii_lowercase();
-                    if matches!(raw.as_str(), "script" | "style") && !raw_attrs.trim_end().ends_with('/') {
-                        let close = raw_text_end(content, i, &raw);
+                    if matches!(name, "script" | "style") && !raw_attrs.trim_end().ends_with('/') {
+                        let close = raw_text_end(content, i, name);
                         text(&mut children, i, close);
                         i = close;
                     }
@@ -1558,6 +1557,7 @@ mod tests {
             ["element svelte:head @0-0", "element script @0-0", "text if (a <b) { c } @0-0"]
         );
         // A component is not the element with the same letters.
+        assert_eq!(template("<Script><p>a</p></Script>\n")[1], "element p @0-0");
         assert_ne!(template("<Link />"), template("<link />"));
     }
 
